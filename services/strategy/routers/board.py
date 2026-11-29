@@ -91,8 +91,12 @@ BT_CACHE_TTL = 60  # 秒（数据量小，短缓存即可，便于手动刷新�
 
 # 每日报告：每道门槛的剔除统计（顺序即展示顺序）
 GATE_KEYS = [
+    ("st", "剔除 ST"),
+    ("non_main", "剔除创业板 / 科创板 / 北交所"),
+    ("not_first_pool", "剔除连板（连板数 > 1，非首板）"),
+    ("late_seal", "剔除 14:05 后首次封板"),
     ("no_data", "日线数据不足 / 停牌 / 当日无 K 线"),
-    ("not_first_board", "首板条件不满足（T-1 未涨停或 T-2 已涨停）"),
+    ("not_first_board", "首板复核不通过（T-1 未涨停或 T-2 已涨停）"),
     ("yizi", "一字板"),
     ("ma20_dev", "收盘偏离 MA20 > 30%"),
     ("many_boards", "近 10 个交易日涨停 ≥ 4 次"),
@@ -282,10 +286,13 @@ def _market_phase() -> Tuple[str, str, bool]:
     return session, today, final_window
 
 
-def _get_candidate_pool(board_date: str) -> Optional[List[Tuple[str, str, Optional[str]]]]:
+def _get_candidate_pool(
+    board_date: str, stats: Optional[dict] = None
+) -> Optional[List[Tuple[str, str, Optional[str]]]]:
     """
     取指定交易日的涨停池，筛出主板首板（连板数 == 1）作为候选。
     同时剔除当日 14:05 之后才首次封板的股票。
+    传入 stats 时会累计各层剔除数量（供每日报告展示）。
     数据源异常返回 None，由调用方决定是否回退全市场扫描。
     """
     try:
@@ -299,19 +306,31 @@ def _get_candidate_pool(board_date: str) -> Optional[List[Tuple[str, str, Option
         return None
 
     pool: List[Tuple[str, str, Optional[str]]] = []
+    if stats is not None:
+        stats["zt_total"] = len(df)
     for _, r in df.iterrows():
         code = str(r.get("代码", "")).strip().zfill(6)
         name = str(r.get("名称", "")).strip()
-        if not code or not _is_main_board(code) or _is_st_name(name):
+        if not code:
+            continue
+        if _is_st_name(name):
+            _bump(stats, "st")
+            continue
+        if not _is_main_board(code):
+            _bump(stats, "non_main")
             continue
         if _safe_int(r.get("连板数", 0)) != 1:
+            _bump(stats, "not_first_pool")
             continue
         # 首板日 14:05 后首次封板 → 剔除；时间不可得则保留（沿用原策略兜底口径）
         seal = _seal_minutes(r.get("首次封板时间"))
         if seal is not None and seal >= FIRST_SEAL_MAX_MIN:
+            _bump(stats, "late_seal")
             continue
         industry = str(r.get("所属行业", "") or "").strip() or None
         pool.append((code, name, industry))
+    if stats is not None:
+        stats["candidate_total"] = len(pool)
     return pool
 
 
@@ -644,12 +663,15 @@ def _compute_board_picks() -> Optional[Tuple[str, List[BoardPick]]]:
         return None
     t1_date, t_date = sessions
 
-    pool = _get_candidate_pool(t1_date)
+    stats = _new_stats()
+    pool = _get_candidate_pool(t1_date, stats)
     if pool is None:
         logger.info("打板：涨停池不可用，回退全市场扫描")
+        stats = _new_stats()
         pool = _full_market_pool()
+        stats["zt_total"] = len(pool)
+        stats["candidate_total"] = len(pool)
 
-    stats = _new_stats()
     matches = _batch_evaluate(
         pool, t_date, mode="final", lhb=_get_lhb_net(t1_date), stats=stats
     )
@@ -658,7 +680,6 @@ def _compute_board_picks() -> Optional[Tuple[str, List[BoardPick]]]:
         date=t1_date,
         target_date=t_date,
         stage="final",
-        pool_total=len(pool),
         stats=stats,
         passed=len(matches),
     )
@@ -731,13 +752,16 @@ def _compute_pre_picks(force: bool = False) -> Optional[Tuple[str, str, List[Boa
                 return result
             logger.info(f"打板预选：{source_date} 龙虎榜已发布，重新计算以应用换手率/净卖出过滤")
 
-    pool = _get_candidate_pool(source_date)
+    stats = _new_stats()
+    pool = _get_candidate_pool(source_date, stats)
     if pool is None:
         logger.info("打板预选：涨停池不可用，回退全市场扫描")
+        stats = _new_stats()
         pool = _full_market_pool()
+        stats["zt_total"] = len(pool)
+        stats["candidate_total"] = len(pool)
 
     lhb = _get_lhb_net(source_date)
-    stats = _new_stats()
     matches = _batch_evaluate(
         pool, source_date, mode="pre", lhb=lhb, stats=stats
     )
@@ -780,7 +804,6 @@ def _compute_pre_picks(force: bool = False) -> Optional[Tuple[str, str, List[Boa
         date=source_date,
         target_date=target_date,
         stage="pre",
-        pool_total=len(pool),
         stats=stats,
         passed=len(matches),
     )
@@ -794,11 +817,12 @@ def _save_report(
     date: str,
     target_date: str,
     stage: str,
-    pool_total: int,
     stats: dict,
     passed: int,
 ) -> None:
     """把本次计算的各道门槛剔除数量落库，供「每日报告」页签展示。"""
+    pool_total = int(stats.get("zt_total", 0))
+    candidate_total = int(stats.get("candidate_total", pool_total))
     gates: List[BoardReportGate] = []
     remaining = pool_total
     for key, label in GATE_KEYS:
@@ -812,6 +836,7 @@ def _save_report(
         target_date=target_date,
         stage=stage,
         pool_total=pool_total,
+        candidate_total=candidate_total,
         passed=passed,
         gates=gates,
         generated_at=_now_cn().strftime("%Y-%m-%d %H:%M:%S"),

@@ -758,6 +758,7 @@ function toBoardReport(raw: any): BoardReport {
     targetDate: raw.target_date ?? raw.targetDate ?? '',
     stage: (raw.stage ?? 'final') as 'pre' | 'final',
     poolTotal: raw.pool_total ?? raw.poolTotal ?? 0,
+    candidateTotal: raw.candidate_total ?? raw.candidateTotal ?? 0,
     passed: raw.passed ?? 0,
     gates: (raw.gates ?? []).map(toBoardReportGate),
     generatedAt: raw.generated_at ?? raw.generatedAt ?? '',

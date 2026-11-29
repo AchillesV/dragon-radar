@@ -1596,24 +1596,29 @@ export const mockBoardBacktest: BoardBacktest = {
 // 「打板」每日报告（mock）
 export const mockBoardReports: BoardReportSummary[] = [
   { date: '2026-11-27', targetDate: '2026-11-30', stage: 'pre', poolTotal: 216, passed: 194, generatedAt: '2026-11-27 20:00:12' },
-  { date: '2026-11-26', targetDate: '2026-11-27', stage: 'final', poolTotal: 38, passed: 3, generatedAt: '2026-11-27 09:30:08' },
-  { date: '2026-11-26', targetDate: '2026-11-27', stage: 'pre', poolTotal: 38, passed: 31, generatedAt: '2026-11-26 20:00:10' },
+  { date: '2026-11-26', targetDate: '2026-11-27', stage: 'final', poolTotal: 65, passed: 3, generatedAt: '2026-11-27 09:30:08' },
+  { date: '2026-11-26', targetDate: '2026-11-27', stage: 'pre', poolTotal: 65, passed: 31, generatedAt: '2026-11-26 20:00:10' },
 ];
 
 export const mockBoardReport: BoardReport = {
   date: '2026-11-26',
   targetDate: '2026-11-27',
   stage: 'final',
-  poolTotal: 38,
+  poolTotal: 65,
+  candidateTotal: 38,
   passed: 3,
   gates: [
-    { key: 'no_data', label: '日线数据不足 / 停牌 / 当日无 K 线', removed: 1, remaining: 37 },
-    { key: 'not_first_board', label: '首板条件不满足（T-1 未涨停或 T-2 已涨停）', removed: 0, remaining: 37 },
-    { key: 'yizi', label: '一字板', removed: 2, remaining: 35 },
-    { key: 'ma20_dev', label: '收盘偏离 MA20 > 30%', removed: 3, remaining: 32 },
-    { key: 'many_boards', label: '近 10 个交易日涨停 ≥ 4 次', removed: 4, remaining: 28 },
-    { key: 'turn_lhb', label: '实际换手率 > 40% 且龙虎榜净卖出', removed: 2, remaining: 26 },
-    { key: 'open_pct', label: '次日开盘涨幅不在 [-10%, -4%)', removed: 23, remaining: 3 },
+    { key: 'st', label: '剔除 ST', removed: 1, remaining: 64 },
+    { key: 'non_main', label: '剔除创业板 / 科创板 / 北交所', removed: 2, remaining: 62 },
+    { key: 'not_first_pool', label: '剔除连板（连板数 > 1，非首板）', removed: 14, remaining: 48 },
+    { key: 'late_seal', label: '剔除 14:05 后首次封板', removed: 1, remaining: 47 },
+    { key: 'no_data', label: '日线数据不足 / 停牌 / 当日无 K 线', removed: 1, remaining: 46 },
+    { key: 'not_first_board', label: '首板复核不通过（T-1 未涨停或 T-2 已涨停）', removed: 0, remaining: 46 },
+    { key: 'yizi', label: '一字板', removed: 2, remaining: 44 },
+    { key: 'ma20_dev', label: '收盘偏离 MA20 > 30%', removed: 3, remaining: 41 },
+    { key: 'many_boards', label: '近 10 个交易日涨停 ≥ 4 次', removed: 4, remaining: 37 },
+    { key: 'turn_lhb', label: '实际换手率 > 40% 且龙虎榜净卖出', removed: 2, remaining: 35 },
+    { key: 'open_pct', label: '次日开盘涨幅不在 [-10%, -4%)', removed: 32, remaining: 3 },
   ],
   generatedAt: '2026-11-27 09:30:08',
 };

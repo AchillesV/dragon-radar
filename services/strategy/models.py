@@ -381,7 +381,8 @@ class BoardReport(BaseModel):
     date: str                          # 首板日
     target_date: str                   # 最终选股日 / 预选的目标交易日
     stage: str = "final"               # pre / final
-    pool_total: int = 0                # 进入评估的候选数量
+    pool_total: int = 0                # 起点数量（当日涨停池；回退全市场扫描时为该池数量）
+    candidate_total: int = 0           # 通过池构建后进入评估的候选数量
     passed: int = 0                    # 最终入选数量
     gates: List[BoardReportGate] = []
     generated_at: str = ""

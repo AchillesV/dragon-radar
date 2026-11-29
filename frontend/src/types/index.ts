@@ -426,6 +426,7 @@ export interface BoardReport {
   targetDate: string;
   stage: 'pre' | 'final';
   poolTotal: number;
+  candidateTotal: number;
   passed: number;
   gates: BoardReportGate[];
   generatedAt: string;

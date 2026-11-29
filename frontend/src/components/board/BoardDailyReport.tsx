@@ -102,9 +102,12 @@ export default function BoardDailyReport() {
       label: `${r.date} → ${r.targetDate}（${stageLabel(r.stage)}）`,
     })) ?? [];
 
-  const gates = report?.gates ?? [];
+  const gates = (report?.gates ?? []).filter(
+    (g) => !(report?.stage === 'pre' && g.key === 'open_pct'),
+  );
   const passed = report?.passed ?? 0;
   const poolTotal = report?.poolTotal ?? 0;
+  const candidateTotal = report?.candidateTotal ?? 0;
 
   return (
     <div>
@@ -124,7 +127,7 @@ export default function BoardDailyReport() {
           </div>
           <div style={{ fontSize: 12, color: COLORS.textMuted }}>
             {report && report.date
-              ? `${report.date} 首板 → ${report.targetDate || report.date} ${stageLabel(report.stage)}｜候选 ${poolTotal} 只 → 入选 ${passed} 只`
+              ? `${report.date} 首板 → ${report.targetDate || report.date} ${stageLabel(report.stage)}｜涨停池 ${poolTotal} → 候选 ${candidateTotal} → 入选 ${passed}`
               : '每道门槛各剔除多少支股票'}
           </div>
         </div>
@@ -166,8 +169,8 @@ export default function BoardDailyReport() {
             }}
           >
             {[
-              ['候选池', `${poolTotal}`, COLORS.textPrimary],
-              ['累计剔除', `${Math.max(0, poolTotal - passed)}`, COLORS.fall],
+              ['涨停池', `${poolTotal}`, COLORS.textPrimary],
+              ['候选池', `${candidateTotal}`, COLORS.chartBlue],
               ['最终入选', `${passed}`, COLORS.rise],
             ].map(([label, value, color]) => (
               <Card
@@ -220,9 +223,9 @@ export default function BoardDailyReport() {
         }}
       >
         <strong style={{ color: COLORS.textSecondary }}>口径说明</strong>
-        ：候选池 = 当日涨停池中已剔除 ST / 非主板 / 连板数≠1 / 14:05 后首次封板的股票；
-        表中「本层剔除」按选股顺序逐层累计（先被前一道门槛剔除的股票不会重复计入后续门槛），
-        「剩余」为该门槛通过后的数量。预选仅应用前 5 道门槛，最终口径额外应用开盘涨幅与排序。
+        ：起点为当日涨停池（含全部板块）；「本层剔除」按选股顺序逐层累计（先被前一道门槛剔除的股票不会重复计入后续门槛），
+        「剩余」为该门槛通过后的数量。候选池 = 剔除非主板 / ST / 连板 / 14:05 后首封之后的股票；
+        预选仅应用前 9 道门槛，最终口径额外应用开盘涨幅过滤与排序。
       </div>
     </div>
   );
