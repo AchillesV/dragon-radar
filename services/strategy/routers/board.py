@@ -807,8 +807,9 @@ def _compute_pre_picks(force: bool = False) -> Optional[Tuple[str, str, List[Boa
         stats=stats,
         passed=len(matches),
     )
-    # 收盘后（含 20:00 自动任务）的预选结果落库，供下一交易日直接展示
-    if hm >= CLOSE_TIME_MIN:
+    # 已收盘或针对历史交易日的计算：落库预选快照，保证「选股」与「每日报告」口径一致
+    today = now_dt.strftime("%Y-%m-%d")
+    if hm >= CLOSE_TIME_MIN or source_date < today:
         board_store.save_pre(source_date, target_date, picks, lhb_ready=lhb is not None)
     return result
 
