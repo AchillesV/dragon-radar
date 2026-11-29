@@ -49,7 +49,9 @@ def _fetch_hist_tencent(code: str, days: int = 25) -> Optional[pd.DataFrame]:
         text = r.text
         data = json.loads(text[text.index("=") + 1:])
         rows = data["data"][full]["day"]
-        df = pd.DataFrame(rows, columns=["日期", "开盘", "收盘", "最高", "最低", "成交量"])
+        # 腾讯部分股票会多返回 1 列（如成交额），这里只取前 6 列，避免列数不匹配导致整只股票被丢弃
+        df = pd.DataFrame(rows).iloc[:, :6]
+        df.columns = ["日期", "开盘", "收盘", "最高", "最低", "成交量"]
         for col in ["开盘", "收盘", "最高", "最低", "成交量"]:
             df[col] = pd.to_numeric(df[col], errors="coerce")
         df["涨跌幅"] = df["收盘"].pct_change() * 100
