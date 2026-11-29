@@ -365,3 +365,32 @@ class BoardBacktest(BaseModel):
     stats: List[BacktestStats] = []
     stocks: List[BoardBacktestStock] = []
     note: str = ""
+
+
+# ---------------------------------------------------------------------------
+# 「打板」每日报告（各道门槛剔除数量）
+# ---------------------------------------------------------------------------
+class BoardReportGate(BaseModel):
+    key: str
+    label: str
+    removed: int = 0      # 在这一道门槛被剔除的数量
+    remaining: int = 0    # 通过该门槛后剩余数量
+
+
+class BoardReport(BaseModel):
+    date: str                          # 首板日
+    target_date: str                   # 最终选股日 / 预选的目标交易日
+    stage: str = "final"               # pre / final
+    pool_total: int = 0                # 进入评估的候选数量
+    passed: int = 0                    # 最终入选数量
+    gates: List[BoardReportGate] = []
+    generated_at: str = ""
+
+
+class BoardReportSummary(BaseModel):
+    date: str
+    target_date: str
+    stage: str
+    pool_total: int = 0
+    passed: int = 0
+    generated_at: str = ""

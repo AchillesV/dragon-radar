@@ -8,6 +8,7 @@ import { COLORS } from '../constants/colors';
 import { formatChangePct } from '../utils/format';
 import { LoadingState, EmptyState, ErrorState } from '../components/common/StatusStates';
 import BoardBacktestView from '../components/board/BoardBacktestView';
+import BoardDailyReport from '../components/board/BoardDailyReport';
 import type { BoardPick } from '../types';
 
 function formatVolume(v?: number): string {
@@ -26,7 +27,7 @@ function stageBadge(stage: 'pre' | 'final') {
 
 export default function Board() {
   const isMobile = useIsMobile();
-  const [activeTab, setActiveTab] = useState<'picks' | 'backtest'>('picks');
+  const [activeTab, setActiveTab] = useState<'picks' | 'backtest' | 'report'>('picks');
   const [selectedDate, setSelectedDate] = useState<string | undefined>(undefined);
 
   const preselection = useBoardPreselection();
@@ -320,10 +321,11 @@ export default function Board() {
     <div>
       <Tabs
         activeKey={activeTab}
-        onChange={(k) => setActiveTab(k as 'picks' | 'backtest')}
+        onChange={(k) => setActiveTab(k as 'picks' | 'backtest' | 'report')}
         items={[
           { key: 'picks', label: '选股' },
           { key: 'backtest', label: '回测' },
+          { key: 'report', label: '每日报告' },
         ]}
         tabBarStyle={{ marginBottom: 16, borderBottom: '1px solid var(--c-border)' }}
       />
@@ -336,8 +338,8 @@ export default function Board() {
         </div>
         <div style={{ fontSize: 12, color: COLORS.textMuted, lineHeight: 1.7 }}>
           {stage === 'pre'
-            ? `下一交易日 ${targetDate || '—'} 预选：基于 ${sourceDate || '—'} 首板，仅应用规则 ①-④；${targetDate || '次日'} 09:30 后自动应用开盘涨幅过滤与排序`
-            : `最终选股 ${targetDate || '—'}：已应用规则 ①-⑥，按开盘涨幅升序排名，首选为策略买入标的`}
+            ? `下一交易日 ${targetDate || '—'} 预选：基于 ${sourceDate || '—'} 首板，仅应用规则 ①-⑤；${targetDate || '次日'} 09:30 后自动应用开盘涨幅过滤与排序`
+            : `最终选股 ${targetDate || '—'}：已应用规则 ①-⑦，按开盘涨幅升序排名，首选为策略买入标的`}
         </div>
         {picks.length > 0 && (
           <div style={{ fontSize: 12, color: COLORS.textMuted, marginTop: 6 }}>
@@ -431,17 +433,19 @@ export default function Board() {
         }}
       >
         <strong style={{ color: COLORS.textSecondary }}>选股规则</strong>
-        ：① 首板涨停（涨停日当天涨停、前一交易日未涨停，且首板日首次封板早于 14:10）；② 剔除一字板；③ 剔除首板日收盘偏离 MA20 &gt; 30%；
+        ：① 首板涨停（涨停日当天涨停、前一交易日未涨停，且首板日首次封板早于 14:05）；② 剔除一字板；③ 剔除首板日收盘偏离 MA20 &gt; 30%；
         ④ 剔除近 10 日涨停 ≥ 4 次；⑤ 剔除首板日实际换手率 &gt; 40% 且龙虎榜净卖出（两条同时满足）；
         ⑥ 次日开盘涨幅落在 [-10%, -4%)；⑦ 按开盘涨幅升序排名，第 1 名为策略首选。
         股票池为主板（600/601/603/605/000/001/002/003），已剔除科创板 688、创业板 300/301、北交所与 ST。
         <br />
-        收盘后展示「下一交易日预选」（仅规则 ①-⑤），每个交易日 15:30 自动计算并落库；次日 09:30 后自动应用规则 ⑥⑦ 得到最终结果并落库，
+        收盘后展示「下一交易日预选」（仅规则 ①-⑤），每个交易日 20:00 自动计算并落库；次日 09:30 后自动应用规则 ⑥⑦ 得到最终结果并落库，
         也可随时点击「重新计算」立即触发。最终结果仅保留最近 10 个交易日。
       </div>
         </>
-      ) : (
+      ) : activeTab === 'backtest' ? (
         <BoardBacktestView />
+      ) : (
+        <BoardDailyReport />
       )}
     </div>
   );

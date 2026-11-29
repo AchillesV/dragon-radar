@@ -14,6 +14,8 @@ import type {
   BoardPick,
   BoardStageResult,
   BoardBacktest,
+  BoardReport,
+  BoardReportSummary,
 } from '../types';
 
 export const mockStocks: StockRow[] = [
@@ -1589,4 +1591,29 @@ export const mockBoardBacktest: BoardBacktest = {
     { date: '2026-11-05', code: '000977', name: '浪潮信息', industry: '计算机设备', isTop: false, openPct: -4.35, entry: 40.31, ret1: -1.36, ret3: -2.46, ret5: -3.40, ret10: -1.10 },
   ],
   note: '回测基于本地每日最终选股快照 + 腾讯日线：T 日开盘买入，T+h 收盘卖出；收益未计手续费与滑点。',
+};
+
+// 「打板」每日报告（mock）
+export const mockBoardReports: BoardReportSummary[] = [
+  { date: '2026-11-27', targetDate: '2026-11-30', stage: 'pre', poolTotal: 216, passed: 194, generatedAt: '2026-11-27 20:00:12' },
+  { date: '2026-11-26', targetDate: '2026-11-27', stage: 'final', poolTotal: 38, passed: 3, generatedAt: '2026-11-27 09:30:08' },
+  { date: '2026-11-26', targetDate: '2026-11-27', stage: 'pre', poolTotal: 38, passed: 31, generatedAt: '2026-11-26 20:00:10' },
+];
+
+export const mockBoardReport: BoardReport = {
+  date: '2026-11-26',
+  targetDate: '2026-11-27',
+  stage: 'final',
+  poolTotal: 38,
+  passed: 3,
+  gates: [
+    { key: 'no_data', label: '日线数据不足 / 停牌 / 当日无 K 线', removed: 1, remaining: 37 },
+    { key: 'not_first_board', label: '首板条件不满足（T-1 未涨停或 T-2 已涨停）', removed: 0, remaining: 37 },
+    { key: 'yizi', label: '一字板', removed: 2, remaining: 35 },
+    { key: 'ma20_dev', label: '收盘偏离 MA20 > 30%', removed: 3, remaining: 32 },
+    { key: 'many_boards', label: '近 10 个交易日涨停 ≥ 4 次', removed: 4, remaining: 28 },
+    { key: 'turn_lhb', label: '实际换手率 > 40% 且龙虎榜净卖出', removed: 2, remaining: 26 },
+    { key: 'open_pct', label: '次日开盘涨幅不在 [-10%, -4%)', removed: 23, remaining: 3 },
+  ],
+  generatedAt: '2026-11-27 09:30:08',
 };

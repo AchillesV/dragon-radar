@@ -412,3 +412,30 @@ export interface BoardBacktest {
   stocks: BoardBacktestStock[];
   note: string;
 }
+
+// 「打板」每日报告（各道门槛剔除数量）
+export interface BoardReportGate {
+  key: string;
+  label: string;
+  removed: number;
+  remaining: number;
+}
+
+export interface BoardReport {
+  date: string;
+  targetDate: string;
+  stage: 'pre' | 'final';
+  poolTotal: number;
+  passed: number;
+  gates: BoardReportGate[];
+  generatedAt: string;
+}
+
+export interface BoardReportSummary {
+  date: string;
+  targetDate: string;
+  stage: 'pre' | 'final';
+  poolTotal: number;
+  passed: number;
+  generatedAt: string;
+}

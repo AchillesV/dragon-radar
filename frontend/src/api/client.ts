@@ -25,6 +25,9 @@ import type {
   BoardStageResult,
   BoardBacktest,
   BoardBacktestStock,
+  BoardReport,
+  BoardReportGate,
+  BoardReportSummary,
 } from '../types';
 import {
   mockStocks,
@@ -44,6 +47,8 @@ import {
   mockBoardPicks,
   mockBoardPreselection,
   mockBoardBacktest,
+  mockBoardReport,
+  mockBoardReports,
 } from '../mock/data';
 
 const USE_MOCK = import.meta.env.VITE_USE_MOCK !== 'false';
@@ -733,6 +738,50 @@ export async function fetchBoardBacktest(days: number): Promise<BoardBacktest> {
   if (USE_MOCK) { await delay(400); return mockBoardBacktest; }
   const res = await http.get('/board/backtest', { params: { days }, timeout: 180000 });
   return toBoardBacktest(res.data);
+}
+
+// ---- 每日报告（各道门槛剔除数量）----
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function toBoardReportGate(raw: any): BoardReportGate {
+  return {
+    key: raw.key ?? '',
+    label: raw.label ?? '',
+    removed: raw.removed ?? 0,
+    remaining: raw.remaining ?? 0,
+  };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function toBoardReport(raw: any): BoardReport {
+  return {
+    date: raw.date ?? '',
+    targetDate: raw.target_date ?? raw.targetDate ?? '',
+    stage: (raw.stage ?? 'final') as 'pre' | 'final',
+    poolTotal: raw.pool_total ?? raw.poolTotal ?? 0,
+    passed: raw.passed ?? 0,
+    gates: (raw.gates ?? []).map(toBoardReportGate),
+    generatedAt: raw.generated_at ?? raw.generatedAt ?? '',
+  };
+}
+
+export async function fetchBoardReports(): Promise<BoardReportSummary[]> {
+  if (USE_MOCK) { await delay(200); return mockBoardReports; }
+  const res = await http.get('/board/reports', { timeout: 30000 });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  return (res.data as any[]).map((r) => ({
+    date: r.date ?? '',
+    targetDate: r.target_date ?? r.targetDate ?? '',
+    stage: (r.stage ?? 'final') as 'pre' | 'final',
+    poolTotal: r.pool_total ?? r.poolTotal ?? 0,
+    passed: r.passed ?? 0,
+    generatedAt: r.generated_at ?? r.generatedAt ?? '',
+  }));
+}
+
+export async function fetchBoardReport(date: string, stage: 'pre' | 'final'): Promise<BoardReport> {
+  if (USE_MOCK) { await delay(300); return mockBoardReport; }
+  const res = await http.get('/board/report', { params: { date, stage }, timeout: 30000 });
+  return toBoardReport(res.data);
 }
 
 // ---- 多条件过滤 ----

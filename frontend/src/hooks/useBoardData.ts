@@ -4,6 +4,8 @@ import {
   fetchBoardDates,
   fetchBoardPreselection,
   fetchBoardBacktest,
+  fetchBoardReport,
+  fetchBoardReports,
   syncBoardPicks,
 } from '../api/client';
 
@@ -53,5 +55,22 @@ export function useBoardBacktest(days: number) {
     queryKey: ['board', 'backtest', days],
     queryFn: () => fetchBoardBacktest(days),
     staleTime: 5 * 60 * 1000,
+  });
+}
+
+// 「打板 → 每日报告」：各道门槛剔除数量
+export function useBoardReports() {
+  return useQuery({
+    queryKey: ['board', 'reports'],
+    queryFn: fetchBoardReports,
+    staleTime: 2 * 60 * 1000,
+  });
+}
+
+export function useBoardReport(date?: string, stage: 'pre' | 'final' = 'final') {
+  return useQuery({
+    queryKey: ['board', 'report', date ?? 'latest', stage],
+    queryFn: () => fetchBoardReport(date ?? '', stage),
+    staleTime: 2 * 60 * 1000,
   });
 }

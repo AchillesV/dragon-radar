@@ -27,6 +27,7 @@
 """
 import asyncio
 import logging
+import threading
 import time
 from datetime import datetime, timedelta
 from statistics import median
@@ -41,6 +42,9 @@ from models import (
     BoardStageResult,
     BoardBacktest,
     BoardBacktestStock,
+    BoardReport,
+    BoardReportGate,
+    BoardReportSummary,
     BacktestStats,
 )
 from routers.screening import _fetch_hist_tencent, _HIST_CACHE
@@ -72,8 +76,8 @@ OPEN_PCT_MIN = -0.10
 OPEN_PCT_MAX = -0.040
 OPEN_PCT_TOL = 1e-6
 
-# 首板日首次封板时间上限：14:10（QMT「14:10 后触板」规则）
-FIRST_SEAL_MAX_MIN = 14 * 60 + 10
+# 首板日首次封板时间上限：14:05（QMT「14:05 后触板」规则）
+FIRST_SEAL_MAX_MIN = 14 * 60 + 5
 
 # 首板日「实际换手率 > 40% 且 龙虎榜净卖出」剔除（取交集，两条同时满足才剔除）
 TURN_FILTER_ON = True
@@ -85,10 +89,25 @@ FLOAT_CACHE_TTL = 24 * 3600   # 股本变动极少，按代码缓存 1 天
 BT_HORIZONS = (1, 3, 5, 10)
 BT_CACHE_TTL = 60  # 秒（数据量小，短缓存即可，便于手动刷新看到最新结果）
 
-# 交易时段（北京时间，分钟数）：09:30 开盘、15:00 收盘；15:30 自动计算次日预选
+# 每日报告：每道门槛的剔除统计（顺序即展示顺序）
+GATE_KEYS = [
+    ("no_data", "日线数据不足 / 停牌 / 当日无 K 线"),
+    ("not_first_board", "首板条件不满足（T-1 未涨停或 T-2 已涨停）"),
+    ("yizi", "一字板"),
+    ("ma20_dev", "收盘偏离 MA20 > 30%"),
+    ("many_boards", "近 10 个交易日涨停 ≥ 4 次"),
+    ("turn_lhb", "实际换手率 > 40% 且龙虎榜净卖出"),
+    ("open_pct", "次日开盘涨幅不在 [-10%, -4%)"),
+]
+GATE_LABELS = dict(GATE_KEYS)
+_stats_lock = threading.Lock()
+_cal_cache: dict = {"ts": 0.0, "value": None}
+CAL_TTL = 3600
+
+# 交易时段（北京时间，分钟数）：09:30 开盘、15:00 收盘；20:00 自动计算次日预选
 OPEN_TIME_MIN = 9 * 60 + 30
 CLOSE_TIME_MIN = 15 * 60
-PRE_AUTO_TIME_MIN = 15 * 60 + 30
+PRE_AUTO_TIME_MIN = 20 * 60
 AUTO_CHECK_INTERVAL = 60  # 秒
 
 MAX_WORKERS = 20
@@ -105,6 +124,18 @@ _float_cache: dict = {}  # 代码 -> (ts, 流通股本(股) / None)
 
 def _is_main_board(code: str) -> bool:
     return str(code)[:3] in MAIN_BOARD_PREFIX
+
+
+def _new_stats() -> dict:
+    return {k: 0 for k, _ in GATE_KEYS}
+
+
+def _bump(stats: Optional[dict], key: str) -> None:
+    """累加某道门槛的剔除数量（评估在多个线程中并发执行）。"""
+    if stats is None:
+        return
+    with _stats_lock:
+        stats[key] = stats.get(key, 0) + 1
 
 
 def _is_st_name(name: str) -> bool:
@@ -177,6 +208,64 @@ def _last_two_sessions() -> Optional[Tuple[str, str]]:
         return None
     dates = [str(x) for x in df["日期"].tolist()]
     return dates[-2], dates[-1]
+
+
+def _trading_calendar() -> Optional[List[str]]:
+    """交易日历（以 600000 日线日期为准），供「近 10 日涨停」按交易日对齐。"""
+    now = time.time()
+    if _cal_cache["value"] is not None and now - _cal_cache["ts"] < CAL_TTL:
+        return _cal_cache["value"]
+    df = _fetch_hist_tencent("600000", days=30)
+    if df is None or df.empty or len(df) < BAN_MANY_BOARDS_N + 1:
+        return _cal_cache["value"]
+    dates = [str(x) for x in df["日期"].tolist()]
+    _cal_cache.update(ts=now, value=dates)
+    return dates
+
+
+def _count_boards_by_calendar(
+    close_map: dict, anchor_date: str, cal: Optional[List[str]]
+) -> Optional[int]:
+    """
+    按交易日历统计「截至 anchor_date（含）的近 10 个交易日」涨停次数。
+
+    停牌日不进 close_map，窗口仍按日历推进，不会因个别停牌把窗口整体错一格
+    （与 QMT 派生版「按交易日历日期对齐」口径一致）。无法对齐时返回 None，由调用方回退。
+    """
+    n = BAN_MANY_BOARDS_N
+    if not cal or anchor_date not in cal:
+        return None
+    idx = cal.index(anchor_date)
+    if idx + 1 < n:
+        return None
+    count = 0
+    for i in range(n):
+        cur_day = cal[idx - n + 1 + i]
+        prev_day = cal[idx - n + i]
+        cur = close_map.get(cur_day)
+        prv = close_map.get(prev_day)
+        if not cur or not prv or cur <= 0 or prv <= 0:
+            continue
+        if (cur / prv - 1.0) > LIMIT_PCT_MAIN + 0.05:
+            continue
+        if _is_limit_up_tick(cur, prv):
+            count += 1
+    return count
+
+
+def _count_boards_by_index(closes: List[float], start: int) -> int:
+    """回退口径：按 bar 下标回溯 10 根（停牌会造成窗口错位）。"""
+    count = 0
+    for k in range(start, start + BAN_MANY_BOARDS_N):
+        cur = closes[-1 - k]
+        prv = closes[-2 - k]
+        if cur <= 0 or prv <= 0:
+            continue
+        if (cur / prv - 1.0) > LIMIT_PCT_MAIN + 0.05:
+            continue
+        if _is_limit_up_tick(cur, prv):
+            count += 1
+    return count
 
 
 def _market_phase() -> Tuple[str, str, bool]:
@@ -349,16 +438,23 @@ def _reject_high_turn_net_sell(code: str, vol_lots: float, lhb: Optional[dict]) 
 
 
 def _evaluate_final(
-    code: str, name: str, industry: Optional[str], t_date: str, lhb: Optional[dict] = None
+    code: str,
+    name: str,
+    industry: Optional[str],
+    t_date: str,
+    lhb: Optional[dict] = None,
+    stats: Optional[dict] = None,
 ) -> Optional[dict]:
     """最终口径：首板日 = T-1，按 T 日开盘涨幅筛选。"""
     df = _fetch_hist_full(code)
     if df is None or df.empty or len(df) < BAN_HIGH_DEV_N + 1:
+        _bump(stats, "no_data")
         return None
 
     dates = [str(x) for x in df["日期"].tolist()]
     # 当日无 K 线（停牌/未开盘）直接跳过
     if dates[-1] != t_date:
+        _bump(stats, "no_data")
         return None
 
     closes = [float(x) for x in df["收盘"].tolist()]
@@ -369,51 +465,52 @@ def _evaluate_final(
     c_t2 = closes[-3]   # T-2 收盘
     c_t3 = closes[-4]   # T-3 收盘
     if c_t1 <= 0 or c_t2 <= 0 or c_t3 <= 0:
+        _bump(stats, "no_data")
         return None
 
     # 1) 昨日首板：T-1 涨停，T-2 未涨停
-    if not _is_limit_up(c_t1, c_t2):
-        return None
-    if _is_limit_up(c_t2, c_t3):
+    if not _is_limit_up(c_t1, c_t2) or _is_limit_up(c_t2, c_t3):
+        _bump(stats, "not_first_board")
         return None
 
     # 2) 剔除昨日一字板（开盘、收盘双封）
     lu_t1 = _limit_up_price(c_t2)
     o_t1 = opens[-2]
     if lu_t1 > 0 and o_t1 >= lu_t1 * (1.0 - YIZI_TOL) and c_t1 >= lu_t1 * (1.0 - YIZI_TOL):
+        _bump(stats, "yizi")
         return None
 
     # 3) 黑名单 1：T-1 收盘偏离 MA20 超过 30%
     ma20 = sum(closes[-(BAN_HIGH_DEV_N + 1):-1]) / float(BAN_HIGH_DEV_N)
     if ma20 > 0 and c_t1 / ma20 - 1.0 > BAN_HIGH_DEV_THR + 1e-9:
+        _bump(stats, "ma20_dev")
         return None
 
-    # 4) 黑名单 2：近 10 个交易日（截至 T-1）涨停次数 >= 4
-    boards = 0
-    for k in range(1, BAN_MANY_BOARDS_N + 1):
-        cur = closes[-1 - k]
-        prv = closes[-2 - k]
-        if cur <= 0 or prv <= 0:
-            continue
-        if (cur / prv - 1.0) > LIMIT_PCT_MAIN + 0.05:
-            continue
-        if _is_limit_up_tick(cur, prv):
-            boards += 1
+    # 4) 黑名单 2：近 10 个交易日（截至 T-1）涨停次数 >= 4（按交易日历对齐）
+    close_map = dict(zip(dates, closes))
+    boards = _count_boards_by_calendar(close_map, dates[-2], _trading_calendar())
+    if boards is None:
+        boards = _count_boards_by_index(closes, start=1)
     if boards >= BAN_MANY_BOARDS_THR:
+        _bump(stats, "many_boards")
         return None
 
     # 5) 剔除：首板日（T-1）实际换手率 > 40% 且 龙虎榜净卖出
     if _reject_high_turn_net_sell(code, volumes[-2], lhb):
+        _bump(stats, "turn_lhb")
         return None
 
     # 6) 今日开盘涨幅区间 [-10%, -4%)
     o_t = opens[-1]
     if o_t <= 0:
+        _bump(stats, "no_data")
         return None
     open_pct = o_t / c_t1 - 1.0
     if open_pct < OPEN_PCT_MIN - OPEN_PCT_TOL:
+        _bump(stats, "open_pct")
         return None
     if open_pct >= OPEN_PCT_MAX - OPEN_PCT_TOL:
+        _bump(stats, "open_pct")
         return None
 
     change_pct = closes[-1] / c_t1 - 1.0 if c_t1 > 0 else 0.0
@@ -432,11 +529,17 @@ def _evaluate_final(
 
 
 def _evaluate_pre(
-    code: str, name: str, industry: Optional[str], t_date: str, lhb: Optional[dict] = None
+    code: str,
+    name: str,
+    industry: Optional[str],
+    t_date: str,
+    lhb: Optional[dict] = None,
+    stats: Optional[dict] = None,
 ) -> Optional[dict]:
-    """预选口径：首板日 = t_date（最新交易日），只套用规则 1~4，不应用开盘涨幅与排序。"""
+    """预选口径：首板日 = t_date（最新交易日），只套用规则 1~5，不应用开盘涨幅与排序。"""
     df = _fetch_hist_full(code)
     if df is None or df.empty or len(df) < BAN_HIGH_DEV_N + 1:
+        _bump(stats, "no_data")
         return None
 
     dates = [str(x) for x in df["日期"].tolist()]
@@ -448,49 +551,49 @@ def _evaluate_pre(
     if dates[-1] > t_date:
         cut = sum(1 for d in dates if d <= t_date)
         if cut < BAN_HIGH_DEV_N + 1:
+            _bump(stats, "no_data")
             return None
         dates, closes, opens, volumes = dates[:cut], closes[:cut], opens[:cut], volumes[:cut]
     if dates[-1] != t_date:
+        _bump(stats, "no_data")
         return None
 
     c_t = closes[-1]    # T 收盘（首板日）
     c_t1 = closes[-2]   # T-1 收盘
     c_t2 = closes[-3]   # T-2 收盘
     if c_t <= 0 or c_t1 <= 0 or c_t2 <= 0:
+        _bump(stats, "no_data")
         return None
 
     # 1) 首板：T 涨停，T-1 未涨停
-    if not _is_limit_up(c_t, c_t1):
-        return None
-    if _is_limit_up(c_t1, c_t2):
+    if not _is_limit_up(c_t, c_t1) or _is_limit_up(c_t1, c_t2):
+        _bump(stats, "not_first_board")
         return None
 
     # 2) 剔除一字板（T 开盘、收盘双封）
     lu_t = _limit_up_price(c_t1)
     if lu_t > 0 and opens[-1] >= lu_t * (1.0 - YIZI_TOL) and c_t >= lu_t * (1.0 - YIZI_TOL):
+        _bump(stats, "yizi")
         return None
 
     # 3) 黑名单 1：T 收盘偏离 MA20 超过 30%
     ma20 = sum(closes[-(BAN_HIGH_DEV_N + 1):-1]) / float(BAN_HIGH_DEV_N)
     if ma20 > 0 and c_t / ma20 - 1.0 > BAN_HIGH_DEV_THR + 1e-9:
+        _bump(stats, "ma20_dev")
         return None
 
-    # 4) 黑名单 2：近 10 个交易日（截至 T）涨停次数 >= 4
-    boards = 0
-    for k in range(0, BAN_MANY_BOARDS_N):
-        cur = closes[-1 - k]
-        prv = closes[-2 - k]
-        if cur <= 0 or prv <= 0:
-            continue
-        if (cur / prv - 1.0) > LIMIT_PCT_MAIN + 0.05:
-            continue
-        if _is_limit_up_tick(cur, prv):
-            boards += 1
+    # 4) 黑名单 2：近 10 个交易日（截至 T）涨停次数 >= 4（按交易日历对齐）
+    close_map = dict(zip(dates, closes))
+    boards = _count_boards_by_calendar(close_map, dates[-1], _trading_calendar())
+    if boards is None:
+        boards = _count_boards_by_index(closes, start=0)
     if boards >= BAN_MANY_BOARDS_THR:
+        _bump(stats, "many_boards")
         return None
 
     # 5) 剔除：首板日（T）实际换手率 > 40% 且 龙虎榜净卖出
     if _reject_high_turn_net_sell(code, volumes[-1], lhb):
+        _bump(stats, "turn_lhb")
         return None
 
     change_pct = c_t / c_t1 - 1.0 if c_t1 > 0 else 0.0
@@ -513,6 +616,7 @@ def _batch_evaluate(
     t_date: str,
     mode: str,
     lhb: Optional[dict] = None,
+    stats: Optional[dict] = None,
 ) -> List[dict]:
     results: List[dict] = []
     if not cands:
@@ -520,7 +624,7 @@ def _batch_evaluate(
     fn = _evaluate_pre if mode == "pre" else _evaluate_final
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
         futs = {
-            pool.submit(fn, code, name, industry, t_date, lhb): code
+            pool.submit(fn, code, name, industry, t_date, lhb, stats): code
             for code, name, industry in cands
         }
         for fut in futs:
@@ -545,8 +649,19 @@ def _compute_board_picks() -> Optional[Tuple[str, List[BoardPick]]]:
         logger.info("打板：涨停池不可用，回退全市场扫描")
         pool = _full_market_pool()
 
-    matches = _batch_evaluate(pool, t_date, mode="final", lhb=_get_lhb_net(t1_date))
+    stats = _new_stats()
+    matches = _batch_evaluate(
+        pool, t_date, mode="final", lhb=_get_lhb_net(t1_date), stats=stats
+    )
     matches.sort(key=lambda m: m["open_pct"])
+    _save_report(
+        date=t1_date,
+        target_date=t_date,
+        stage="final",
+        pool_total=len(pool),
+        stats=stats,
+        passed=len(matches),
+    )
 
     picks: List[BoardPick] = []
     for i, m in enumerate(matches, start=1):
@@ -583,7 +698,7 @@ def _compute_pre_picks(force: bool = False) -> Optional[Tuple[str, str, List[Boa
     预选：基于最新交易日 T 的首板，套用规则 1~5，给出下一交易日的预选池。
     返回 (下一交易日, T, 结果)。
 
-    结果优先取内存缓存，其次取收盘后落库的预选快照；只有两者都没有（或 15:30 计算时
+    结果优先取内存缓存，其次取收盘后落库的预选快照；只有两者都没有（或 20:00 计算时
     当日龙虎榜尚未发布、现已可用）才会重新扫描。
     """
     sessions = _last_two_sessions()
@@ -622,9 +737,17 @@ def _compute_pre_picks(force: bool = False) -> Optional[Tuple[str, str, List[Boa
         pool = _full_market_pool()
 
     lhb = _get_lhb_net(source_date)
-    matches = _batch_evaluate(pool, source_date, mode="pre", lhb=lhb)
+    stats = _new_stats()
+    matches = _batch_evaluate(
+        pool, source_date, mode="pre", lhb=lhb, stats=stats
+    )
     # 规则 6（按开盘涨幅排序）不应用于预选，这里按代码稳定排序便于展示
     matches.sort(key=lambda m: m["code"])
+    if not matches and pool:
+        logger.warning(
+            f"打板预选：{source_date} 候选 {len(pool)} 只全部被过滤，"
+            f"门槛命中 {stats}"
+        )
 
     target_date = _next_weekday(source_date)
     picks: List[BoardPick] = []
@@ -653,14 +776,51 @@ def _compute_pre_picks(force: bool = False) -> Optional[Tuple[str, str, List[Boa
         )
     result = (target_date, source_date, picks)
     _pre_cache.update(key=source_date, ts=now, value=result)
-    # 收盘后（含 15:30 自动任务）的预选结果落库，供下一交易日直接展示
+    _save_report(
+        date=source_date,
+        target_date=target_date,
+        stage="pre",
+        pool_total=len(pool),
+        stats=stats,
+        passed=len(matches),
+    )
+    # 收盘后（含 20:00 自动任务）的预选结果落库，供下一交易日直接展示
     if hm >= CLOSE_TIME_MIN:
         board_store.save_pre(source_date, target_date, picks, lhb_ready=lhb is not None)
     return result
 
 
+def _save_report(
+    date: str,
+    target_date: str,
+    stage: str,
+    pool_total: int,
+    stats: dict,
+    passed: int,
+) -> None:
+    """把本次计算的各道门槛剔除数量落库，供「每日报告」页签展示。"""
+    gates: List[BoardReportGate] = []
+    remaining = pool_total
+    for key, label in GATE_KEYS:
+        removed = int(stats.get(key, 0))
+        remaining = max(0, remaining - removed)
+        gates.append(
+            BoardReportGate(key=key, label=label, removed=removed, remaining=remaining)
+        )
+    report = BoardReport(
+        date=date,
+        target_date=target_date,
+        stage=stage,
+        pool_total=pool_total,
+        passed=passed,
+        gates=gates,
+        generated_at=_now_cn().strftime("%Y-%m-%d %H:%M:%S"),
+    )
+    board_store.save_report(date, stage, report.model_dump())
+
+
 def _auto_precompute_if_due() -> None:
-    """交易日 15:30 后自动计算下一交易日预选并落库（每天最多一次）。"""
+    """交易日 20:00 后自动计算下一交易日预选并落库（每天最多一次）。"""
     global _auto_pre_date
 
     now = _now_cn()
@@ -680,13 +840,13 @@ def _auto_precompute_if_due() -> None:
     target_date, source_date, picks = result
     _auto_pre_date = today
     logger.info(
-        f"打板：15:30 后自动完成 {source_date} 预选，"
+        f"打板：20:00 后自动完成 {source_date} 预选，"
         f"下一交易日 {target_date} 共 {len(picks)} 只"
     )
 
 
 async def auto_pre_loop() -> None:
-    """后台任务：每隔 60 秒检查是否到达预选自动计算时间（15:30）。"""
+    """后台任务：每隔 60 秒检查是否到达预选自动计算时间（20:00）。"""
     while True:
         try:
             await asyncio.to_thread(_auto_precompute_if_due)
@@ -962,6 +1122,49 @@ async def sync_board_candidates():
 async def get_board_dates():
     """最近 10 个有最终快照的交易日（倒序）。"""
     return board_store.list_dates(limit=board_store.KEEP_DAYS)
+
+
+@router.get("/reports", response_model=List[BoardReportSummary])
+async def get_board_reports():
+    """每日报告摘要列表（最近 10 个首板日），供前端下拉选择。"""
+    return [BoardReportSummary(**d) for d in board_store.list_reports()]
+
+
+@router.get("/report", response_model=BoardReport)
+async def get_board_report(date: Optional[str] = None, stage: str = "final"):
+    """
+    「每日报告」：某首板日每道门槛剔除的股票数量。
+
+    - 不传 date：取已有报告中最新的一条（优先所请求的阶段）。
+    - 只读已落库的报告，不触发扫描；无记录时返回空门槛列表。
+    """
+    summaries = board_store.list_reports()
+    if not summaries:
+        return BoardReport(
+            date=date or "", target_date="", stage=stage, gates=[],
+            generated_at="",
+        )
+
+    if date:
+        chosen = next(
+            (s for s in summaries if s["date"] == date and s["stage"] == stage),
+            next((s for s in summaries if s["date"] == date), None),
+        )
+    else:
+        chosen = next((s for s in summaries if s["stage"] == stage), summaries[0])
+
+    if chosen is None:
+        return BoardReport(
+            date=date or "", target_date="", stage=stage, gates=[], generated_at="",
+        )
+
+    payload = board_store.load_report(chosen["date"], chosen["stage"])
+    if payload is None:
+        return BoardReport(
+            date=chosen["date"], target_date=chosen["target_date"],
+            stage=chosen["stage"], gates=[], generated_at="",
+        )
+    return BoardReport(**payload)
 
 
 @router.get("/backtest", response_model=BoardBacktest)

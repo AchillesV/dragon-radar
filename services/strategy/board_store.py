@@ -67,6 +67,17 @@ def _get_conn() -> sqlite3.Connection:
             )
             """
         )
+        _CONN.execute(
+            """
+            CREATE TABLE IF NOT EXISTS board_report (
+                date TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (date, stage)
+            )
+            """
+        )
         _CONN.execute("CREATE INDEX IF NOT EXISTS idx_board_snapshot_date ON board_snapshot(date)")
         _CONN.commit()
     return _CONN
@@ -139,6 +150,73 @@ def load_pre(source_date: str) -> Optional[Tuple[str, List[BoardPick], bool]]:
     except Exception:
         return None
     return row[0], picks, bool(row[2])
+
+
+def save_report(date: str, stage: str, payload: dict) -> None:
+    """保存某首板日某阶段（pre/final）的每日报告（各门槛剔除数量）。"""
+    created_at = payload.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with _DB_LOCK:
+        conn = _get_conn()
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO board_report (date, stage, payload, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (date, stage, json.dumps(payload, ensure_ascii=False), created_at),
+        )
+        conn.commit()
+        dates = [
+            r[0]
+            for r in conn.execute(
+                "SELECT DISTINCT date FROM board_report ORDER BY date DESC"
+            ).fetchall()
+        ]
+        if len(dates) > KEEP_DAYS:
+            conn.execute("DELETE FROM board_report WHERE date < ?", (dates[KEEP_DAYS - 1],))
+            conn.commit()
+
+
+def load_report(date: str, stage: str) -> Optional[dict]:
+    """读取某首板日某阶段的每日报告；无记录返回 None。"""
+    with _DB_LOCK:
+        row = _get_conn().execute(
+            "SELECT payload FROM board_report WHERE date = ? AND stage = ?", (date, stage)
+        ).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(row[0])
+    except Exception:
+        return None
+
+
+def list_reports(limit: int = KEEP_DAYS) -> List[dict]:
+    """最近的每日报告摘要（按日期倒序），供前端下拉选择。"""
+    with _DB_LOCK:
+        rows = _get_conn().execute(
+            """
+            SELECT date, stage, payload, created_at FROM board_report
+            ORDER BY date DESC, stage ASC LIMIT ?
+            """,
+            (limit * 2,),
+        ).fetchall()
+    out: List[dict] = []
+    for date, stage, payload, created_at in rows:
+        try:
+            data = json.loads(payload)
+        except Exception:
+            continue
+        out.append(
+            {
+                "date": date,
+                "target_date": data.get("target_date", date),
+                "stage": stage,
+                "pool_total": data.get("pool_total", 0),
+                "passed": data.get("passed", 0),
+                "generated_at": created_at,
+            }
+        )
+    return out[:limit]
 
 
 def has_snapshot(date: str) -> bool:
