@@ -26,17 +26,22 @@ const columns = [
     key: 'removed',
     width: 110,
     align: 'right' as const,
-    render: (v: number) => (
-      <span
-        style={{
-          color: v > 0 ? COLORS.fall : COLORS.textMuted,
-          fontWeight: v > 0 ? 700 : 400,
-          fontVariantNumeric: 'tabular-nums',
-        }}
-      >
-        {v > 0 ? `-${v}` : '0'}
-      </span>
-    ),
+    render: (v: number) => {
+      if (v < 0) {
+        return <span style={{ color: COLORS.rise, fontWeight: 700 }}>+{-v}</span>;
+      }
+      return (
+        <span
+          style={{
+            color: v > 0 ? COLORS.fall : COLORS.textMuted,
+            fontWeight: v > 0 ? 700 : 400,
+            fontVariantNumeric: 'tabular-nums',
+          }}
+        >
+          {v > 0 ? `-${v}` : '0'}
+        </span>
+      );
+    },
   },
   {
     title: '剩余',
@@ -53,6 +58,9 @@ const columns = [
     key: 'keep',
     width: 150,
     render: (_: unknown, r: BoardReportGate, index: number) => {
+      if (r.removed < 0) {
+        return <span style={{ fontSize: 11, color: COLORS.textMuted }}>补入</span>;
+      }
       const base = r.remaining + r.removed;
       const pct = base > 0 ? Math.round((r.remaining / base) * 100) : 0;
       return (
@@ -224,8 +232,8 @@ export default function BoardDailyReport() {
       >
         <strong style={{ color: COLORS.textSecondary }}>口径说明</strong>
         ：起点为当日涨停池（含全部板块）；「本层剔除」按选股顺序逐层累计（先被前一道门槛剔除的股票不会重复计入后续门槛），
-        「剩余」为该门槛通过后的数量。候选池 = 剔除非主板 / ST / 连板 / 14:05 后首封之后的股票；
-        预选仅应用前 9 道门槛，最终口径额外应用开盘涨幅过滤与排序。
+        「剩余」为该门槛通过后的数量。「补入」= 全市场快照中收盘涨停、但未被东财涨停池收录的主板股票（仅当日计算可用）。
+        「14:05 后首次触板」用分钟线最高价判定（与 QMT 触板口径一致）；预选不应用开盘涨幅与排序。
       </div>
     </div>
   );

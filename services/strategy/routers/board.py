@@ -5,7 +5,8 @@
   1. 股票池：主板（600/601/603/605/000/001/002/003），剔除科创板 688、创业板
      300/301、北交所与 ST。
   2. 首板：涨停日当天涨停、前一交易日未涨停（连板数 = 1）。
-     剔除首板日 14:05 之后才首次封板的股票（QMT「14:05 后触板」规则）。
+     剔除首板日 14:05 之后才首次「触板」的股票（QMT「14:05 后触板」规则）：
+     用东财 1 分钟 K 线最高价判断首次触板，分钟数据缺失时回退涨停池的「首次封板时间」。
   3. 剔除一字板（开盘与收盘均贴在涨停价）。
   4. 黑名单：首板日收盘偏离 MA20 > 30%；近 10 个交易日涨停次数 >= 4。
   5. 剔除：首板日实际换手率（成交量/流通股本）> 40% 且 当日龙虎榜净卖出（取交集）。
@@ -19,9 +20,9 @@
     只有最终结果落库（SQLite），保留最近 10 个交易日。
 
 说明：
-  - 「14:05 后触板」改用涨停池的「首次封板时间」字段判断，无需 QMT 分钟数据；
-    字段缺失时按原策略兜底口径「无法判断则不剔除」处理。
-  - 换手率/龙虎榜任一数据缺失时一律保留（与 QMT 策略兜底口径一致）：
+  - 候选池 = 东财涨停池（主板、非 ST、连板数 = 1）∪ 全市场快照中收盘涨停但未进涨停池的
+    主板股票（对应 QMT「实层口径 ∪ 涨停池」；快照仅对当日有效，历史日期只取涨停池）。
+    换手率/龙虎榜任一数据缺失时一律保留（与 QMT 策略兜底口径一致）：
     akshare 未提供「自由流通股本」，分母回退为「已上市流通A股」，与流通换手率同口径。
   - 价格口径使用腾讯日线（不复权），对绝大多数交易日与 QMT 前复权判定一致。
 """
@@ -76,8 +77,10 @@ OPEN_PCT_MIN = -0.10
 OPEN_PCT_MAX = -0.040
 OPEN_PCT_TOL = 1e-6
 
-# 首板日首次封板时间上限：14:05（QMT「14:05 后触板」规则）
+# 首板日首次触板时间上限：14:05（QMT「14:05 后触板」规则）
 FIRST_SEAL_MAX_MIN = 14 * 60 + 5
+MIN_TOUCH_TTL = 6 * 3600      # 分钟线触板结果缓存
+SPOT_TTL = 3600               # 全市场快照缓存，避免重复拉取（单次约 70 秒）
 
 # 首板日「实际换手率 > 40% 且 龙虎榜净卖出」剔除（取交集，两条同时满足才剔除）
 TURN_FILTER_ON = True
@@ -94,9 +97,9 @@ GATE_KEYS = [
     ("st", "剔除 ST"),
     ("non_main", "剔除创业板 / 科创板 / 北交所"),
     ("not_first_pool", "剔除连板（连板数 > 1，非首板）"),
-    ("late_seal", "剔除 14:05 后首次封板"),
     ("no_data", "日线数据不足 / 停牌 / 当日无 K 线"),
     ("not_first_board", "首板复核不通过（T-1 未涨停或 T-2 已涨停）"),
+    ("late_seal", "剔除 14:05 后首次触板"),
     ("yizi", "一字板"),
     ("ma20_dev", "收盘偏离 MA20 > 30%"),
     ("many_boards", "近 10 个交易日涨停 ≥ 4 次"),
@@ -106,6 +109,8 @@ GATE_KEYS = [
 GATE_LABELS = dict(GATE_KEYS)
 _stats_lock = threading.Lock()
 _cal_cache: dict = {"ts": 0.0, "value": None}
+_min_cache: dict = {}          # (code, date) -> (ts, 分钟数|None)
+_spot_cache: dict = {"date": None, "ts": 0.0, "value": None}
 CAL_TTL = 3600
 
 # 交易时段（北京时间，分钟数）：09:30 开盘、15:00 收盘；20:00 自动计算次日预选
@@ -231,6 +236,93 @@ def _trading_calendar() -> Optional[List[str]]:
     return dates
 
 
+def _first_touch_minute(code: str, date: str, limit_price: float) -> Optional[int]:
+    """
+    指定交易日首次触及涨停价的分钟数（如 846 表示 14:06）。
+
+    与 QMT「14:05 后触板」口径一致：用东财 1 分钟 K 线的最高价判断「触板」，
+    而不是涨停池的「首次封板（封住）时间」——很多股票 14:05 前触板、之后才封住。
+    数据不可得返回 None，由调用方回退到涨停池的封板时间。
+    """
+    if limit_price <= 0:
+        return None
+    key = (code, date)
+    now = time.time()
+    hit = _min_cache.get(key)
+    if hit is not None and now - hit[0] < MIN_TOUCH_TTL:
+        return hit[1]
+
+    minutes: Optional[int] = None
+    try:
+        import akshare as ak
+
+        df = ak.stock_zh_a_hist_min_em(
+            symbol=code,
+            start_date=f"{date} 09:30:00",
+            end_date=f"{date} 15:00:00",
+            period="1",
+            adjust="",
+        )
+        if df is not None and not df.empty:
+            thresh = limit_price * (1.0 - YIZI_TOL)
+            touched = df[df["最高"].astype(float) >= thresh]
+            if not touched.empty:
+                ts = str(touched.iloc[0]["时间"])   # 2026-11-27 10:53:00
+                minutes = int(ts[11:13]) * 60 + int(ts[14:16])
+    except Exception as e:
+        logger.debug(f"打板：{code} {date} 分钟线获取失败 {e}")
+    _min_cache[key] = (now, minutes)
+    return minutes
+
+
+def _spot_supplement(
+    board_date: str, known: set, stats: Optional[dict] = None
+) -> List[Tuple[str, str, Optional[str], Optional[int]]]:
+    """
+    补池：收盘涨停但未被东财涨停池收录的主板股票（对应 QMT 的「实层口径 ∪ 涨停池」）。
+
+    全市场快照只能反映当前交易日，因此仅在 board_date 为今天时生效；
+    补入的股票封板时间未知，后续由分钟线判断是否 14:05 后触板。
+    """
+    if board_date != _now_cn().strftime("%Y-%m-%d"):
+        return []
+
+    now = time.time()
+    df = _spot_cache["value"]
+    if df is None or _spot_cache["date"] != board_date or now - _spot_cache["ts"] > SPOT_TTL:
+        try:
+            import akshare as ak
+
+            df = ak.stock_zh_a_spot_em()
+            _spot_cache.update(date=board_date, ts=now, value=df)
+        except Exception as e:
+            logger.warning(f"打板：全市场快照获取失败，跳过补池 {e}")
+            return []
+    if df is None or getattr(df, "empty", True):
+        return []
+
+    extra: List[Tuple[str, str, Optional[str], Optional[int]]] = []
+    for _, r in df.iterrows():
+        code = str(r.get("代码", "")).strip().zfill(6)
+        name = str(r.get("名称", "")).strip()
+        if not code or code in known:
+            continue
+        if _is_st_name(name) or not _is_main_board(code):
+            continue
+        try:
+            pct = float(r.get("涨跌幅", 0) or 0)
+            amount = float(r.get("成交额", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        # 停牌/退市股在快照里是 NaN 报价，用「成交额 > 0」剔除（写成 not(...) 以排除 NaN）
+        if not (pct >= 9.8) or not (amount > 0):
+            continue
+        extra.append((code, name, None, None))
+    if stats is not None:
+        stats["supplement"] = len(extra)
+    return extra
+
+
 def _count_boards_by_calendar(
     close_map: dict, anchor_date: str, cal: Optional[List[str]]
 ) -> Optional[int]:
@@ -309,9 +401,10 @@ def _get_candidate_pool(
     if df is None or df.empty:
         return None
 
-    pool: List[Tuple[str, str, Optional[str]]] = []
+    pool: List[Tuple[str, str, Optional[str], Optional[int]]] = []
     if stats is not None:
         stats["zt_total"] = len(df)
+    known = {str(r.get("代码", "")).strip().zfill(6) for _, r in df.iterrows()}
     for _, r in df.iterrows():
         code = str(r.get("代码", "")).strip().zfill(6)
         name = str(r.get("名称", "")).strip()
@@ -326,22 +419,20 @@ def _get_candidate_pool(
         if _safe_int(r.get("连板数", 0)) != 1:
             _bump(stats, "not_first_pool")
             continue
-        # 首板日 14:05 后首次封板 → 剔除；时间不可得则保留（沿用原策略兜底口径）
-        seal = _seal_minutes(r.get("首次封板时间"))
-        if seal is not None and seal >= FIRST_SEAL_MAX_MIN:
-            _bump(stats, "late_seal")
-            continue
         industry = str(r.get("所属行业", "") or "").strip() or None
-        pool.append((code, name, industry))
+        # 涨停池的「首次封板时间」仅作兜底，14:05 判定在评估阶段用分钟线触板时间
+        pool.append((code, name, industry, _seal_minutes(r.get("首次封板时间"))))
+
+    pool.extend(_spot_supplement(board_date, known, stats))
     if stats is not None:
         stats["candidate_total"] = len(pool)
     return pool
 
 
-def _full_market_pool() -> List[Tuple[str, str, Optional[str]]]:
+def _full_market_pool() -> List[Tuple[str, str, Optional[str], Optional[int]]]:
     """回退：用全市场股票池（已剔除创业板/科创板/ST），只保留主板。"""
     return [
-        (code, name, None)
+        (code, name, None, None)
         for code, name in _get_universe()
         if _is_main_board(code) and not _is_st_name(name)
     ]
@@ -465,6 +556,7 @@ def _evaluate_final(
     name: str,
     industry: Optional[str],
     t_date: str,
+    seal_min: Optional[int] = None,
     lhb: Optional[dict] = None,
     stats: Optional[dict] = None,
 ) -> Optional[dict]:
@@ -501,6 +593,14 @@ def _evaluate_final(
     o_t1 = opens[-2]
     if lu_t1 > 0 and o_t1 >= lu_t1 * (1.0 - YIZI_TOL) and c_t1 >= lu_t1 * (1.0 - YIZI_TOL):
         _bump(stats, "yizi")
+        return None
+
+    # 2.5) 剔除首板日 14:05 后首次触板（分钟线优先，缺失时用涨停池封板时间兜底）
+    touch = _first_touch_minute(code, dates[-2], lu_t1)
+    if touch is None:
+        touch = seal_min
+    if touch is not None and touch >= FIRST_SEAL_MAX_MIN:
+        _bump(stats, "late_seal")
         return None
 
     # 3) 黑名单 1：T-1 收盘偏离 MA20 超过 30%
@@ -556,6 +656,7 @@ def _evaluate_pre(
     name: str,
     industry: Optional[str],
     t_date: str,
+    seal_min: Optional[int] = None,
     lhb: Optional[dict] = None,
     stats: Optional[dict] = None,
 ) -> Optional[dict]:
@@ -599,6 +700,14 @@ def _evaluate_pre(
         _bump(stats, "yizi")
         return None
 
+    # 2.5) 剔除首板日 14:05 后首次触板（分钟线优先，缺失时用涨停池封板时间兜底）
+    touch = _first_touch_minute(code, t_date, lu_t)
+    if touch is None:
+        touch = seal_min
+    if touch is not None and touch >= FIRST_SEAL_MAX_MIN:
+        _bump(stats, "late_seal")
+        return None
+
     # 3) 黑名单 1：T 收盘偏离 MA20 超过 30%
     ma20 = sum(closes[-(BAN_HIGH_DEV_N + 1):-1]) / float(BAN_HIGH_DEV_N)
     if ma20 > 0 and c_t / ma20 - 1.0 > BAN_HIGH_DEV_THR + 1e-9:
@@ -635,7 +744,7 @@ def _evaluate_pre(
 
 
 def _batch_evaluate(
-    cands: List[Tuple[str, str, Optional[str]]],
+    cands: List[Tuple[str, str, Optional[str], Optional[int]]],
     t_date: str,
     mode: str,
     lhb: Optional[dict] = None,
@@ -646,10 +755,10 @@ def _batch_evaluate(
         return results
     fn = _evaluate_pre if mode == "pre" else _evaluate_final
     with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
-        futs = {
-            pool.submit(fn, code, name, industry, t_date, lhb, stats): code
-            for code, name, industry in cands
-        }
+        futs = {}
+        for code, name, industry, seal_min in cands:
+            fut = pool.submit(fn, code, name, industry, t_date, seal_min, lhb, stats)
+            futs[fut] = code
         for fut in futs:
             try:
                 m = fut.result()
@@ -832,9 +941,21 @@ def _save_report(
     """把本次计算的各道门槛剔除数量落库，供「每日报告」页签展示。"""
     pool_total = int(stats.get("zt_total", 0))
     candidate_total = int(stats.get("candidate_total", pool_total))
+    supplement = int(stats.get("supplement", 0))
     gates: List[BoardReportGate] = []
     remaining = pool_total
     for key, label in GATE_KEYS:
+        if key == "no_data" and supplement > 0:
+            # 补池（收盘涨停但未进涨停池）属于「加回」，放在评估门槛之前展示
+            remaining += supplement
+            gates.append(
+                BoardReportGate(
+                    key="supplement",
+                    label="补入：收盘涨停但未进东财涨停池",
+                    removed=-supplement,
+                    remaining=remaining,
+                )
+            )
         removed = int(stats.get(key, 0))
         remaining = max(0, remaining - removed)
         gates.append(
