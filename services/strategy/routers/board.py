@@ -221,6 +221,10 @@ def _trading_calendar() -> Optional[List[str]]:
         return _cal_cache["value"]
     df = _fetch_hist_tencent("600000", days=30)
     if df is None or df.empty or len(df) < BAN_MANY_BOARDS_N + 1:
+        # 缓存里可能是短周期/失败状态，清掉后重试一次，避免整体回退到下标口径
+        _HIST_CACHE.pop("600000", None)
+        df = _fetch_hist_tencent("600000", days=30)
+    if df is None or df.empty or len(df) < BAN_MANY_BOARDS_N + 1:
         return _cal_cache["value"]
     dates = [str(x) for x in df["日期"].tolist()]
     _cal_cache.update(ts=now, value=dates)
@@ -672,6 +676,8 @@ def _compute_board_picks() -> Optional[Tuple[str, List[BoardPick]]]:
         stats["zt_total"] = len(pool)
         stats["candidate_total"] = len(pool)
 
+    # 预热交易日历：避免并发评估时取不到日历而回退到「按 K 线下标」的旧口径
+    _trading_calendar()
     matches = _batch_evaluate(
         pool, t_date, mode="final", lhb=_get_lhb_net(t1_date), stats=stats
     )
@@ -762,6 +768,8 @@ def _compute_pre_picks(force: bool = False) -> Optional[Tuple[str, str, List[Boa
         stats["candidate_total"] = len(pool)
 
     lhb = _get_lhb_net(source_date)
+    # 预热交易日历：避免并发评估时取不到日历而回退到「按 K 线下标」的旧口径
+    _trading_calendar()
     matches = _batch_evaluate(
         pool, source_date, mode="pre", lhb=lhb, stats=stats
     )
